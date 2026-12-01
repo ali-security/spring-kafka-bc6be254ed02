@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -68,6 +69,29 @@ public class DefaultKafkaHeaderMapper extends AbstractKafkaHeaderMapper {
 					"java.util",
 					"org.springframework.util"
 			);
+
+	/**
+	 * Types that are never trusted for header deserialization, even when their package is
+	 * trusted, because constructing them from an untrusted header value has a side
+	 * effect. For example, deserializing a {@code java.net.InetAddress} calls
+	 * {@code InetAddress.getByName()}, which performs a DNS lookup during deserialization,
+	 * and constructing a {@code java.util.Timer} starts a new thread.
+	 * Such headers are returned to the application as a {@link NonTrustedHeaderType}.
+	 */
+	private static final Set<String> UNTRUSTED_TYPES = new HashSet<>(Arrays.asList(
+					"java.net.InetAddress",
+					"java.net.Inet4Address",
+					"java.net.Inet6Address",
+					"java.net.InetSocketAddress",
+					"java.util.Timer"
+			));
+
+	/**
+	 * The maximum number of array dimensions in a trusted header type; the JVM does not
+	 * allow more than 255. Resolving a type with more dimensions than this is rejected
+	 * because it can exhaust the stack of the consumer thread.
+	 */
+	private static final int MAX_ARRAY_DIMENSIONS = 255;
 
 	private static final List<String> DEFAULT_TO_STRING_CLASSES =
 			Arrays.asList(
@@ -206,6 +230,15 @@ public class DefaultKafkaHeaderMapper extends AbstractKafkaHeaderMapper {
 	 * If any of the supplied packages is {@code "*"}, all packages are trusted.
 	 * If a class for a non-trusted package is encountered, the header is returned to the
 	 * application with value of type {@link NonTrustedHeaderType}.
+	 * <p>
+	 * A small set of types is never trusted, even if their package or {@code "*"} is
+	 * trusted: those whose construction has a network side effect
+	 * ({@code java.net.InetAddress}, {@code java.net.Inet4Address},
+	 * {@code java.net.Inet6Address} and {@code java.net.InetSocketAddress}, since
+	 * deserializing them performs a DNS lookup) and {@code java.util.Timer}, whose
+	 * construction starts a new thread. Such headers, and arrays of them, are always
+	 * returned as a {@link NonTrustedHeaderType}. Array types with more than 255
+	 * dimensions, the limit of the JVM, are never trusted either.
 	 * @param packagesToTrust the packages to trust.
 	 */
 	public void addTrustedPackages(String... packagesToTrust) {
@@ -365,6 +398,43 @@ public class DefaultKafkaHeaderMapper extends AbstractKafkaHeaderMapper {
 	protected boolean trusted(String requestedType) {
 		if (requestedType.equals(NonTrustedHeaderType.class.getName())) {
 			return true;
+		}
+		int start = 0;
+		int end = requestedType.length();
+		int dimensions = 0;
+		boolean stripped;
+		// Reduce the type to its element class name between start and end, counting the
+		// array dimensions. Every array form ClassUtils.forName() accepts is stripped, in any
+		// combination, e.g. "[[Ljava.lang.String;", "java.lang.String[][]" and
+		// "[Ljava.lang.String[];", so an array of an untrusted type is not trusted either.
+		do {
+			stripped = false;
+			// Leading '[' characters (JVM notation)
+			while (start < end && requestedType.charAt(start) == '[') {
+				start++;
+				dimensions++;
+				stripped = true;
+			}
+			// The "L...;" wrapper of an object element type in JVM notation
+			if (end - start > 1 && requestedType.charAt(start) == 'L' && requestedType.charAt(end - 1) == ';') {
+				start++;
+				end--;
+				stripped = true;
+			}
+			// Trailing "[]" pairs (source notation); stop before the element name would be empty
+			while (end - 2 > start && requestedType.charAt(end - 2) == '['
+					&& requestedType.charAt(end - 1) == ']') {
+				end -= 2;
+				dimensions++;
+				stripped = true;
+			}
+		}
+		while (stripped);
+		if (dimensions > MAX_ARRAY_DIMENSIONS) {
+			return false;
+		}
+		if (UNTRUSTED_TYPES.contains(requestedType.substring(start, end))) {
+			return false;
 		}
 		if (!this.trustedPackages.isEmpty()) {
 			int lastDot = requestedType.lastIndexOf('.');
